@@ -1,0 +1,802 @@
+diff --git a/Platform/Main.swift b/Platform/Main.swift
+index fc44982..cdb2232 100644
+--- a/Platform/Main.swift
++++ b/Platform/Main.swift
+@@ -16,6 +16,9 @@
+ 
+ import Logging
+ import TipKit
++#if os(iOS)
++import Darwin
++#endif
+ #if os(macOS)
+ import AppKit
+ #else
+@@ -51,7 +54,10 @@ class Main {
+             runAsTestHost()
+             return
+         }
+-        #if (os(iOS) || os(visionOS)) && WITH_JIT
++        #if os(iOS) && WITH_JIT
++        jitAvailable = launchedUnderDebugger
++        logger.debug("PadWindows JIT requested with Xcode debugger: \(jitAvailable)")
++        #elseif os(visionOS) && WITH_JIT
+         // check if we have jailbreak
+         if jb_spawn_ptrace_child(CommandLine.argc, CommandLine.unsafeArgv) {
+             logger.info("JIT: ptrace() child spawn trick")
+@@ -88,6 +94,22 @@ class Main {
+         #endif
+         UTMApp.main()
+     }
++
++    #if os(iOS) && WITH_JIT
++    private static var launchedUnderDebugger: Bool {
++        #if DEBUG
++        // Apple QA1361: inspect only the debugger status of our own process.
++        var info = kinfo_proc()
++        var size = MemoryLayout<kinfo_proc>.stride
++        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
++        let mibCount = UInt32(mib.count)
++        return sysctl(&mib, mibCount, &info, &size, nil, 0) == 0
++            && info.kp_proc.p_flag & P_TRACED != 0
++        #else
++        return false
++        #endif
++    }
++    #endif
+     
+     /// True when XCTest loaded this app as the host for a unit test bundle.
+     ///
+diff --git a/Platform/Shared/ContentView.swift b/Platform/Shared/ContentView.swift
+index 97356e5..e2281cc 100644
+--- a/Platform/Shared/ContentView.swift
++++ b/Platform/Shared/ContentView.swift
+@@ -105,7 +105,7 @@ struct ContentView: View {
+             #if !os(visionOS)
+             IQKeyboardManager.shared.enable = true
+             #endif
+-            #if WITH_JIT
++            #if WITH_JIT && !os(iOS)
+             if !Main.jitAvailable {
+                 data.busyWorkAsync {
+                     let jitStreamerAttach = UserDefaults.standard.bool(forKey: "JitStreamerAttach")
+diff --git a/Platform/Shared/VMWizardHardwareView.swift b/Platform/Shared/VMWizardHardwareView.swift
+index 350d1e1..1edf780 100644
+--- a/Platform/Shared/VMWizardHardwareView.swift
++++ b/Platform/Shared/VMWizardHardwareView.swift
+@@ -58,103 +58,148 @@ struct VMWizardHardwareView: View {
+     
+     var body: some View {
+         VMWizardContent("Hardware") {
+-            if !wizardState.useVirtualization {
+-                Toggle("Expert Mode", isOn: $wizardState.isExpertMode)
+-                    .accessibilityIdentifier(UTMAccessibilityID.Wizard.expertMode)
+-                    .help("List all supported hardware. May require manual configuration to boot.")
++            if wizardState.isWindowsOnIPadPreset {
++                windowsOnIPadHardware
++            } else {
++                genericHardware
+             }
+-            if !wizardState.useVirtualization && wizardState.isExpertMode {
+-                Section {
+-                    VMConfigConstantPicker(selection: $wizardState.systemArchitecture)
+-                        .accessibilityIdentifier(UTMAccessibilityID.Wizard.architecture)
+-                        .onChange(of: wizardState.systemArchitecture) { newValue in
+-                            wizardState.setSystemArchitecture(newValue)
+-                        }
+-                } header: {
+-                    Text("Architecture")
+-                }
+-                
+-                Section {
+-                    VMConfigConstantPicker(selection: $wizardState.systemTarget, type: wizardState.systemArchitecture.targetType)
+-                        .accessibilityIdentifier(UTMAccessibilityID.Wizard.target)
+-                } header: {
+-                    Text("System")
++        }
++        .textFieldStyle(.roundedBorder)
++        .onAppear {
++            if wizardState.isWindowsOnIPadPreset {
++                #if os(iOS)
++                let availableMib = UInt64(os_proc_available_memory()) / UInt64(wizardState.bytesInMib)
++                wizardState.refreshWindowsOnIPadMemoryBudget(availableMib)
++                #endif
++            } else if wizardState.useVirtualization {
++                wizardState.isExpertMode = true
++                wizardState.selectedMachine = nil
++                wizardState.prepareVirtualizedHardware()
++            } else if wizardState.selectedMachine == nil {
++                wizardState.applyMachine(SupportedMachine.default(for: wizardState.operatingSystem))
++            }
++        }
++    }
++
++    private var windowsOnIPadHardware: some View {
++        Section {
++            Picker("CPU Cores", selection: $wizardState.systemCpuCount) {
++                Text("2").tag(2)
++                #if !WITH_QEMU_TCI
++                Text("3").tag(3)
++                #endif
++            }
++            HStack {
++                Text("Guest RAM")
++                Spacer()
++                Text("4 GiB").foregroundStyle(.secondary)
++            }
++            HStack {
++                Text("Estimated VM memory")
++                Spacer()
++                Text("\(wizardState.windowsOnIPadMemoryEstimateMib) MiB").foregroundStyle(.secondary)
++            }
++            if let budget = wizardState.windowsOnIPadMemoryBudgetMib {
++                HStack {
++                    Text("Available app memory")
++                    Spacer()
++                    Text("\(budget) MiB").foregroundStyle(.secondary)
+                 }
++            }
++        } footer: {
++            if let budget = wizardState.windowsOnIPadMemoryBudgetMib,
++               budget < UInt64(wizardState.windowsOnIPadMemoryEstimateMib) {
++                Text("This process may not have enough memory to start Windows. iPadOS can close it if the limit is reached.")
++            }
++        }
++    }
+ 
+-            } else if !wizardState.isExpertMode {
+-                Picker("Machine", selection: $wizardState.selectedMachine) {
+-                    ForEach(SupportedMachine.allCases.filter({ $0.isSupported(running: wizardState.operatingSystem )})) { system in
+-                        Text(system.title).tag(system)
+-                    }
+-                }.pickerStyle(.inline)
+-                .accessibilityIdentifier(UTMAccessibilityID.Wizard.machine)
+-                .onChange(of: wizardState.selectedMachine) { newValue in
+-                    guard let newValue = newValue else {
+-                        return
++    @ViewBuilder
++    private var genericHardware: some View {
++        if !wizardState.useVirtualization {
++            Toggle("Expert Mode", isOn: $wizardState.isExpertMode)
++                .accessibilityIdentifier(UTMAccessibilityID.Wizard.expertMode)
++                .help("List all supported hardware. May require manual configuration to boot.")
++        }
++        if !wizardState.useVirtualization && wizardState.isExpertMode {
++            Section {
++                VMConfigConstantPicker(selection: $wizardState.systemArchitecture)
++                    .accessibilityIdentifier(UTMAccessibilityID.Wizard.architecture)
++                    .onChange(of: wizardState.systemArchitecture) { newValue in
++                        wizardState.setSystemArchitecture(newValue)
+                     }
+-                    wizardState.applyMachine(newValue)
+-                }
++            } header: {
++                Text("Architecture")
+             }
++
+             Section {
+-                RAMSlider(systemMemory: $wizardState.systemMemoryMib) { _ in
+-                    wizardState.clampSystemMemory(for: wizardState.selectedMachine, hostMaximumMib: maxMemoryMib)
+-                }
++                VMConfigConstantPicker(selection: $wizardState.systemTarget, type: wizardState.systemArchitecture.targetType)
++                    .accessibilityIdentifier(UTMAccessibilityID.Wizard.target)
+             } header: {
+-                Text("Memory")
++                Text("System")
+             }
+ 
+-            if wizardState.isExpertMode || wizardState.selectedMachine?.maxSupportedCores == 0 {
+-                Section {
+-                    HStack {
+-                        Stepper(value: $wizardState.systemCpuCount, in: minCores...maxCores) {
+-                            Text("CPU Cores")
+-                        }
+-                        NumberTextField("", number: $wizardState.systemCpuCount, prompt: "Default", onEditingChanged: { _ in
+-                            wizardState.clampSystemCpuCount(in: minCores...maxCores)
+-                        })
+-                        .frame(width: 80)
+-                        .multilineTextAlignment(.trailing)
+-                        .accessibilityIdentifier(UTMAccessibilityID.Wizard.cores)
+-                    }
+-                } header: {
+-                    Text("CPU")
++        } else if !wizardState.isExpertMode {
++            Picker("Machine", selection: $wizardState.selectedMachine) {
++                ForEach(SupportedMachine.allCases.filter({ $0.isSupported(running: wizardState.operatingSystem )})) { system in
++                    Text(system.title).tag(system)
++                }
++            }.pickerStyle(.inline)
++            .accessibilityIdentifier(UTMAccessibilityID.Wizard.machine)
++            .onChange(of: wizardState.selectedMachine) { newValue in
++                guard let newValue = newValue else {
++                    return
+                 }
++                wizardState.applyMachine(newValue)
+             }
++        }
++        Section {
++            RAMSlider(systemMemory: $wizardState.systemMemoryMib) { _ in
++                wizardState.clampSystemMemory(for: wizardState.selectedMachine, hostMaximumMib: maxMemoryMib)
++            }
++        } header: {
++            Text("Memory")
++        }
+ 
+-            
+-            
+-            if !wizardState.useAppleVirtualization && wizardState.operatingSystem == .Linux {
+-                DetailedSection("Display Output", description: "There are known issues in some newer Linux drivers including black screen, broken compositing, and apps failing to render.") {
+-                    Toggle("Enable display output", isOn: $wizardState.isDisplayEnabled)
+-                        .onChange(of: wizardState.isDisplayEnabled) { newValue in
+-                            wizardState.setDisplayEnabled(newValue)
+-                        }
+-                    Toggle("Enable hardware OpenGL acceleration", isOn: $wizardState.isGLEnabled)
+-                        .disabled(!wizardState.isDisplayEnabled)
++        if wizardState.isExpertMode || wizardState.selectedMachine?.maxSupportedCores == 0 {
++            Section {
++                HStack {
++                    Stepper(value: $wizardState.systemCpuCount, in: minCores...maxCores) {
++                        Text("CPU Cores")
++                    }
++                    NumberTextField("", number: $wizardState.systemCpuCount, prompt: "Default", onEditingChanged: { _ in
++                        wizardState.clampSystemCpuCount(in: minCores...maxCores)
++                    })
++                    .frame(width: 80)
++                    .multilineTextAlignment(.trailing)
++                    .accessibilityIdentifier(UTMAccessibilityID.Wizard.cores)
+                 }
++            } header: {
++                Text("CPU")
+             }
++        }
+ 
+-            if !wizardState.useVirtualization && wizardState.isExpertMode {
+-                Section {
+-                    Toggle("Legacy Hardware", isOn: $wizardState.legacyHardware)
+-                        .help("If checked, emulated devices with higher compatibility will be instantiated at the cost of performance.")
+-                } header: {
+-                    Text("Options")
+-                }
++        if !wizardState.useAppleVirtualization && wizardState.operatingSystem == .Linux {
++            DetailedSection("Display Output", description: "There are known issues in some newer Linux drivers including black screen, broken compositing, and apps failing to render.") {
++                Toggle("Enable display output", isOn: $wizardState.isDisplayEnabled)
++                    .onChange(of: wizardState.isDisplayEnabled) { newValue in
++                        wizardState.setDisplayEnabled(newValue)
++                    }
++                Toggle("Enable hardware OpenGL acceleration", isOn: $wizardState.isGLEnabled)
++                    .disabled(!wizardState.isDisplayEnabled)
+             }
+         }
+-        .textFieldStyle(.roundedBorder)
+-        .onAppear {
+-            if wizardState.useVirtualization {
+-                wizardState.isExpertMode = true
+-                wizardState.selectedMachine = nil
+-                wizardState.prepareVirtualizedHardware()
+-            } else if wizardState.selectedMachine == nil {
+-                wizardState.applyMachine(SupportedMachine.default(for: wizardState.operatingSystem))
++
++        if !wizardState.useVirtualization && wizardState.isExpertMode {
++            Section {
++                Toggle("Legacy Hardware", isOn: $wizardState.legacyHardware)
++                    .help("If checked, emulated devices with higher compatibility will be instantiated at the cost of performance.")
++            } header: {
++                Text("Options")
+             }
+         }
+     }
+-    
++
+     private func sysctlIntRead(_ name: String) -> Int {
+         var value: Int = 0
+         var size = MemoryLayout<UInt64>.size
+diff --git a/Platform/Shared/VMWizardOSWindowsView.swift b/Platform/Shared/VMWizardOSWindowsView.swift
+index 3cd556f..37f468e 100644
+--- a/Platform/Shared/VMWizardOSWindowsView.swift
++++ b/Platform/Shared/VMWizardOSWindowsView.swift
+@@ -23,38 +23,20 @@ struct VMWizardOSWindowsView: View {
+     var body: some View {
+         VMWizardContent("Windows") {
+             #if !WITH_QEMU_TCI
+-            Section {
+-                Toggle("Install Windows 10 or higher", isOn: $wizardState.isWindows10OrHigher)
+-                    .onChange(of: wizardState.isWindows10OrHigher) { newValue in
+-                        wizardState.setWindows10OrHigher(newValue)
+-                    }
+-                    .disabled(wizardState.legacyHardware)
++            if !wizardState.isWindowsOnIPadPreset {
++                genericImageType
++            }
++            #endif
+ 
+-                if wizardState.isWindows10OrHigher {
+-                    #if os(macOS)
+-                    Button {
+-                        let downloadCrystalFetch = URL(string: "https://mac.getutm.app/crystalfetch/")!
+-                        if let crystalFetch = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "llc.turing.CrystalFetch") {
+-                            NSWorkspace.shared.openApplication(at: crystalFetch, configuration: .init()) { _, error in
+-                                if error != nil {
+-                                    NSWorkspace.shared.open(downloadCrystalFetch)
+-                                }
+-                            }
+-                        } else {
+-                            NSWorkspace.shared.open(downloadCrystalFetch)
+-                        }
+-                    } label: {
+-                        Label("Fetch latest Windows installer…", systemImage: "link")
+-                    }.buttonStyle(.link)
+-                    #endif
+-                    Link(destination: URL(string: "https://docs.getutm.app/guides/windows/")!) {
+-                        Label("Windows Install Guide", systemImage: "link")
+-                    }.buttonStyle(.borderless)
++            if wizardState.isWindowsOnIPadPreset {
++                Section {
++                    Link(destination: URL(string: "https://www.microsoft.com/software-download/windows11arm64")!) {
++                        Label("Download Windows 11 ARM64 ISO", systemImage: "arrow.down.doc")
++                    }
++                } footer: {
++                    Text("Choose an ARM64 Windows installer image.")
+                 }
+-            } header: {
+-                Text("Image File Type")
+             }
+-            #endif
+ 
+             Section {
+                 if wizardState.legacyHardware {
+@@ -105,6 +87,42 @@ struct VMWizardOSWindowsView: View {
+             wizardState.prepareWindowsPage()
+         }
+     }
++
++    #if !WITH_QEMU_TCI
++    private var genericImageType: some View {
++        Section {
++            Toggle("Install Windows 10 or higher", isOn: $wizardState.isWindows10OrHigher)
++                .onChange(of: wizardState.isWindows10OrHigher) { newValue in
++                    wizardState.setWindows10OrHigher(newValue)
++                }
++                .disabled(wizardState.legacyHardware)
++
++            if wizardState.isWindows10OrHigher {
++                #if os(macOS)
++                Button {
++                    let downloadCrystalFetch = URL(string: "https://mac.getutm.app/crystalfetch/")!
++                    if let crystalFetch = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "llc.turing.CrystalFetch") {
++                        NSWorkspace.shared.openApplication(at: crystalFetch, configuration: .init()) { _, error in
++                            if error != nil {
++                                NSWorkspace.shared.open(downloadCrystalFetch)
++                            }
++                        }
++                    } else {
++                        NSWorkspace.shared.open(downloadCrystalFetch)
++                    }
++                } label: {
++                    Label("Fetch latest Windows installer…", systemImage: "link")
++                }.buttonStyle(.link)
++                #endif
++                Link(destination: URL(string: "https://docs.getutm.app/guides/windows/")!) {
++                    Label("Windows Install Guide", systemImage: "link")
++                }.buttonStyle(.borderless)
++            }
++        } header: {
++            Text("Image File Type")
++        }
++    }
++    #endif
+     
+     private func processImage(_ result: Result<URL, Error>) {
+         wizardState.busyWorkAsync {
+diff --git a/Platform/Shared/VMWizardStartView.swift b/Platform/Shared/VMWizardStartView.swift
+index 5832cd7..5ca83a4 100644
+--- a/Platform/Shared/VMWizardStartView.swift
++++ b/Platform/Shared/VMWizardStartView.swift
+@@ -40,6 +40,9 @@ struct VMWizardStartView: View {
+     
+     var body: some View {
+         VMWizardContent("Start") {
++            #if os(iOS)
++            VMWindowsOnIPadSection(wizardState: wizardState, canStart: isEmulationSupported)
++            #endif
+             Section {
+                 let virtButton = Button {
+                     wizardState.useVirtualization = true
+@@ -81,11 +84,13 @@ struct VMWizardStartView: View {
+                     .padding()
+                 }
+                 .buttonStyle(.inList)
++                .disabled(!isEmulationSupported)
+                 .accessibilityIdentifier(UTMAccessibilityID.Wizard.emulate)
+                 
+             } header: {
+                 Text("Custom")
+             } footer: {
++                #if !os(iOS)
+                 if !isEmulationSupported && !isVirtualizationSupported {
+                     Text("Your version of iOS does not support running VMs while unmodified. You must either run UTM while jailbroken or with a remote debugger attached. See https://getutm.app/install/ for more details.")
+                 } else if !isVirtualizationSupported {
+@@ -93,6 +98,7 @@ struct VMWizardStartView: View {
+                 } else if !isEmulationSupported {
+                     Text("This build does not emulation.")
+                 }
++                #endif
+             }
+             Section {
+                 Button {
+@@ -135,6 +141,53 @@ struct VMWizardStartView: View {
+     }
+ }
+ 
++#if os(iOS)
++struct VMWindowsOnIPadSection: View {
++    @ObservedObject var wizardState: VMWizardState
++    var canStart = true
++
++    var body: some View {
++        Section {
++            Button {
++                wizardState.startWindowsOnIPad()
++            } label: {
++                HStack(spacing: 16) {
++                    Image(systemName: "desktopcomputer")
++                        .font(.title)
++                    VStack(alignment: .leading, spacing: 6) {
++                        Text("Windows 11 ARM64")
++                            .font(.headline)
++                        #if WITH_QEMU_TCI
++                        Text("Interpreter · 4 GB RAM · 64 GB disk")
++                        #else
++                        Text(canStart ? "JIT · 4 GB RAM · 64 GB disk" : "JIT requires Xcode Run")
++                        #endif
++                            .font(.caption)
++                    }
++                    Spacer()
++                    Image(systemName: "chevron.right")
++                        .foregroundStyle(.secondary)
++                }
++                .padding(.vertical, 12)
++            }
++            .buttonStyle(.inList)
++            .disabled(!canStart)
++            .accessibilityIdentifier("wizard.windowsOnIPad")
++        } header: {
++            Text("Windows on iPad")
++        } footer: {
++            #if WITH_QEMU_TCI
++            Text("Interpreter mode can boot without a debugger. Windows will run slower in this mode.")
++            #else
++            if !canStart {
++                Text("Connect this iPad to your Mac and use Run in Xcode with Debug executable enabled.")
++            }
++            #endif
++        }
++    }
++}
++#endif
++
+ struct VMWizardStartView_Previews: PreviewProvider {
+     @StateObject static var wizardState = VMWizardState()
+     
+diff --git a/Platform/Shared/VMWizardStartViewTCI.swift b/Platform/Shared/VMWizardStartViewTCI.swift
+index cb231aa..6ab9a2e 100644
+--- a/Platform/Shared/VMWizardStartViewTCI.swift
++++ b/Platform/Shared/VMWizardStartViewTCI.swift
+@@ -21,6 +21,9 @@ struct VMWizardStartViewTCI: View {
+ 
+     var body: some View {
+         VMWizardContent("Start") {
++            #if os(iOS)
++            VMWindowsOnIPadSection(wizardState: wizardState)
++            #endif
+             Section {
+                 Button {
+                     wizardState.useVirtualization = false
+diff --git a/Platform/Shared/VMWizardState.swift b/Platform/Shared/VMWizardState.swift
+index fb67c28..25f6fec 100644
+--- a/Platform/Shared/VMWizardState.swift
++++ b/Platform/Shared/VMWizardState.swift
+@@ -115,6 +115,7 @@ struct AlertMessage: Identifiable {
+             }
+             // virtualization and emulation offer different hardware, so the page starts over
+             if useVirtualization != oldValue {
++                isWindowsOnIPadPreset = false
+                 selectedMachine = nil
+                 isExpertMode = false
+             }
+@@ -131,6 +132,7 @@ struct AlertMessage: Identifiable {
+         didSet {
+             // another operating system starts the hardware page over on its default machine
+             if operatingSystem != oldValue {
++                isWindowsOnIPadPreset = false
+                 selectedMachine = nil
+                 isExpertMode = false
+             }
+@@ -187,6 +189,9 @@ struct AlertMessage: Identifiable {
+     @Published var isOpenSettingsAfterCreation: Bool = false
+     @Published var useNvmeAsDiskInterface = false
+     @Published var machineProperties: String?
++    @Published private(set) var isWindowsOnIPadPreset = false
++    @Published private(set) var windowsOnIPadMemoryBudgetMib: UInt64?
++    @Published private(set) var windowsOnIPadCacheMib = 128
+ 
+     /// SwiftUI BUG: on macOS 12, when VoiceOver is enabled and isBusy changes the disable state of a button being clicked, 
+     var isNeverDisabledWorkaround: Bool {
+@@ -319,6 +324,9 @@ struct AlertMessage: Identifiable {
+         slide = slideOut
+         withAnimation {
+             _ = pageHistory.popLast()
++            if currentPage == .start && isWindowsOnIPadPreset {
++                operatingSystem = .Other
++            }
+         }
+     }
+     
+@@ -466,7 +474,7 @@ struct AlertMessage: Identifiable {
+             if allCards.contains(where: { $0 == newCard }) {
+                 config.displays[0].hardware = AnyQEMUConstant(rawValue: newCard)!
+             }
+-        } else if isGLEnabled || operatingSystem == .Windows, let displayCard = config.displays.first?.hardware {
++        } else if isGLEnabled || (operatingSystem == .Windows && !isWindowsOnIPadPreset), let displayCard = config.displays.first?.hardware {
+             let newCard = displayCard.rawValue + "-gl"
+             let allCards = systemArchitecture.displayDeviceType.allRawValues
+             if allCards.contains(where: { $0 == newCard }) {
+@@ -593,6 +601,12 @@ struct AlertMessage: Identifiable {
+         if legacyHardware && systemArchitecture.hasUsbSupport && systemTarget.hasUsbSupport {
+             config.input.usbBusSupport = .usb2_0
+         }
++        if isWindowsOnIPadPreset {
++            config.system.cpu = QEMUCPU_aarch64.max
++            config.system.jitCacheSize = windowsOnIPadCacheMib
++            config.qemu.hasHypervisor = false
++            config.input.usbBusSupport = .usb3_0
++        }
+         return config
+     }
+     
+@@ -815,6 +829,9 @@ extension VMWizardState {
+     
+     /// Takes the architecture, machine, memory, cores, storage and hardware level of a machine the user picked.
+     func applyMachine(_ machine: SupportedMachine) {
++        if machine != .arm64Virt {
++            isWindowsOnIPadPreset = false
++        }
+         selectedMachine = machine
+         systemArchitecture = machine.architecture
+         systemTarget = machine.target
+@@ -839,6 +856,7 @@ extension VMWizardState {
+     
+     /// A new architecture starts on its default machine and is none of the picked machines.
+     func setSystemArchitecture(_ architecture: QEMUArchitecture) {
++        isWindowsOnIPadPreset = false
+         selectedMachine = nil
+         systemArchitecture = architecture
+         systemTarget = architecture.targetType.default
+@@ -894,14 +912,68 @@ extension VMWizardState {
+         }
+     }
+     
+-    /// Windows installs from a CD image; legacy hardware (always, in UTM SE) cannot run Windows 10.
++    /// Windows installs from a CD image; the iPad ARM64 preset keeps UEFI and the TPM in SE.
+     func prepareWindowsPage() {
+         bootDevice = .cd
+         #if WITH_QEMU_TCI
+-        legacyHardware = true
++        if !isWindowsOnIPadPreset {
++            legacyHardware = true
++        }
+         #endif
+         if legacyHardware {
+             setWindows10OrHigher(false)
+         }
+     }
++
++    var windowsOnIPadMemoryEstimateMib: Int {
++        var system = UTMQemuConfigurationSystem()
++        system.memorySize = systemMemoryMib
++        system.jitCacheSize = windowsOnIPadCacheMib
++        return system.estimatedMemoryUsageMib(hasJitEntitlements: windowsOnIPadUsesSingleMapping)
++    }
++
++    private var windowsOnIPadUsesSingleMapping: Bool {
++        #if WITH_QEMU_TCI
++        // The interpreter does not mirror executable code pages.
++        true
++        #else
++        UTMCapabilities.current.contains(.hasJitEntitlements)
++        #endif
++    }
++
++    func refreshWindowsOnIPadMemoryBudget(_ availableMib: UInt64?) {
++        windowsOnIPadMemoryBudgetMib = availableMib.flatMap { $0 == 0 ? nil : $0 }
++        #if WITH_QEMU_TCI
++        windowsOnIPadCacheMib = 64
++        #else
++        windowsOnIPadCacheMib = 128
++        if let budget = windowsOnIPadMemoryBudgetMib, budget < UInt64(windowsOnIPadMemoryEstimateMib) {
++            windowsOnIPadCacheMib = 64
++        }
++        #endif
++    }
++
++    func startWindowsOnIPad() {
++        useVirtualization = false
++        useAppleVirtualization = false
++        operatingSystem = .Windows
++        applyMachine(.arm64Virt)
++        isWindowsOnIPadPreset = true
++        name = nil
++        bootDevice = .cd
++        bootImageURL = nil
++        systemMemoryMib = 4096
++        systemCpuCount = 2
++        refreshWindowsOnIPadMemoryBudget(nil)
++        storageSizeGib = 64
++        isGLEnabled = false
++        isDisplayEnabled = true
++        setWindows10OrHigher(true)
++        slide = slideIn
++        withAnimation {
++            pageHistory = [.hardware]
++            nextPageBinding.wrappedValue = .hardware
++            nextPageBinding = .constant(nil)
++        }
++    }
+ }
+diff --git a/Platform/iOS/Info.plist b/Platform/iOS/Info.plist
+index 60a5f1e..3bdc1cf 100644
+--- a/Platform/iOS/Info.plist
++++ b/Platform/iOS/Info.plist
+@@ -6,6 +6,8 @@
+ 	<string>None</string>
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>$(DEVELOPMENT_LANGUAGE)</string>
++    <key>CFBundleDisplayName</key>
++    <string>PadWindows</string>
+ 	<key>CFBundleDocumentTypes</key>
+ 	<array>
+ 		<dict>
+diff --git a/Services/UTMQemuVirtualMachine.swift b/Services/UTMQemuVirtualMachine.swift
+index 86b45b2..ab50037 100644
+--- a/Services/UTMQemuVirtualMachine.swift
++++ b/Services/UTMQemuVirtualMachine.swift
+@@ -336,6 +336,11 @@ extension UTMQemuVirtualMachine {
+     }
+     
+     private func _start(options: UTMVirtualMachineStartOptions, environment: [String: String]) async throws {
++        #if os(iOS) && WITH_JIT
++        guard Main.jitAvailable else {
++            throw UTMQemuVirtualMachineError.debuggerRequired
++        }
++        #endif
+         // check if we can actually start this VM
+         guard await isSupported else {
+             throw UTMQemuVirtualMachineError.emulationNotSupported
+@@ -1166,6 +1171,7 @@ extension UTMQemuVirtualMachine {
+ enum UTMQemuVirtualMachineError: Error {
+     case failedToAccessShortcut
+     case emulationNotSupported
++    case debuggerRequired
+     case qemuError(String)
+     case accessDriveImageFailed
+     case accessShareFailed
+@@ -1184,6 +1190,8 @@ extension UTMQemuVirtualMachineError: LocalizedError {
+             return NSLocalizedString("Failed to access data from shortcut.", comment: "UTMQemuVirtualMachine")
+         case .emulationNotSupported:
+             return NSLocalizedString("This build of UTM does not support emulating the architecture of this VM.", comment: "UTMQemuVirtualMachine")
++        case .debuggerRequired:
++            return NSLocalizedString("Launch PadWindows from Xcode with Debug executable enabled to use JIT.", comment: "UTMQemuVirtualMachine")
+         case .qemuError(let message):
+             return message
+         case .accessDriveImageFailed: return NSLocalizedString("Failed to access drive image path.", comment: "UTMQemuVirtualMachine")
+diff --git a/Tests/Shared/Wizard/VMWizardStateTests.swift b/Tests/Shared/Wizard/VMWizardStateTests.swift
+index 9b75e4f..cd1903d 100644
+--- a/Tests/Shared/Wizard/VMWizardStateTests.swift
++++ b/Tests/Shared/Wizard/VMWizardStateTests.swift
+@@ -314,6 +314,94 @@ import XCTest
+         XCTAssertFalse(state.systemBootTpm)
+     }
+ 
++    func testIPadWindowsPresetKeepsModernBootOnBothEditions() throws {
++        let state = VMWizardState()
++        state.startWindowsOnIPad()
++        state.prepareWindowsPage()
++        XCTAssertEqual(state.pageHistory, [.hardware])
++        XCTAssertEqual(state.systemArchitecture, .aarch64)
++        XCTAssertEqual(state.systemTarget.rawValue, "virt")
++        XCTAssertEqual(state.systemMemoryMib, 4096)
++        XCTAssertEqual(state.systemCpuCount, 2)
++        XCTAssertEqual(state.storageSizeGib, 64)
++        XCTAssertFalse(state.legacyHardware)
++        XCTAssertTrue(state.systemBootUefi)
++        XCTAssertTrue(state.systemBootTpm)
++        XCTAssertTrue(state.isWindows10OrHigher)
++        XCTAssertTrue(state.isGuestToolsInstallRequested)
++
++        state.name = "Windows on iPad"
++        state.bootImageURL = image
++        let config = try qemuConfig(state)
++        XCTAssertEqual(config.system.cpu.rawValue, "max")
++        #if WITH_QEMU_TCI
++        XCTAssertEqual(config.system.jitCacheSize, 64)
++        #else
++        XCTAssertEqual(config.system.jitCacheSize, 128)
++        #endif
++        XCTAssertFalse(config.qemu.hasHypervisor)
++        XCTAssertFalse(config.qemu.hasDebugLog)
++        XCTAssertTrue(config.qemu.hasTPMDevice)
++        XCTAssertTrue(config.qemu.hasUefiBoot)
++        XCTAssertNil(config.qemu.machinePropertyOverride)
++        XCTAssertEqual(try systemDisk(config).interface, .nvme)
++        XCTAssertEqual(try systemDisk(config).sizeMib, 65536)
++        XCTAssertEqual(config.drives.filter(\.isExternal).count, 2)
++        XCTAssertEqual(config.displays.first?.hardware.rawValue, "virtio-ramfb")
++        XCTAssertFalse(try XCTUnwrap(config.displays.first).isNativeResolution)
++    }
++
++    func testIPadWindowsPresetReducesTranslationCacheWhenMemoryIsTight() throws {
++        let state = VMWizardState()
++        state.startWindowsOnIPad()
++        state.refreshWindowsOnIPadMemoryBudget(4300)
++        XCTAssertEqual(state.windowsOnIPadMemoryBudgetMib, 4300)
++        state.name = "Windows on iPad"
++        state.bootImageURL = image
++        let config = try qemuConfig(state)
++        XCTAssertEqual(config.system.memorySize, 4096)
++        XCTAssertEqual(config.system.jitCacheSize, 64)
++        XCTAssertLessThan(state.windowsOnIPadMemoryEstimateMib, 4500)
++        state.refreshWindowsOnIPadMemoryBudget(0)
++        XCTAssertNil(state.windowsOnIPadMemoryBudgetMib)
++    }
++
++    func testChangingIPadPresetMachineRestoresGenericWizardBehavior() {
++        let state = VMWizardState()
++        state.startWindowsOnIPad()
++        state.applyMachine(.q35)
++        XCTAssertFalse(state.isWindowsOnIPadPreset)
++        state.startWindowsOnIPad()
++        state.setSystemArchitecture(.x86_64)
++        XCTAssertFalse(state.isWindowsOnIPadPreset)
++        state.startWindowsOnIPad()
++        state.operatingSystem = .Linux
++        XCTAssertFalse(state.isWindowsOnIPadPreset)
++        state.startWindowsOnIPad()
++        state.useVirtualization = true
++        XCTAssertFalse(state.isWindowsOnIPadPreset)
++        state.startWindowsOnIPad()
++        state.back()
++        XCTAssertEqual(state.currentPage, .start)
++        XCTAssertFalse(state.isWindowsOnIPadPreset)
++    }
++
++    func testIPadWindowsPresetRequiresAnInstallerToContinue() {
++        let state = VMWizardState()
++        state.startWindowsOnIPad()
++        state.next()
++        XCTAssertEqual(state.currentPage, .windowsBoot)
++        state.prepareWindowsPage()
++        state.next()
++        XCTAssertEqual(state.currentPage, .windowsBoot)
++        XCTAssertNotNil(state.alertMessage)
++        state.alertMessage = nil
++        state.bootImageURL = image
++        state.next()
++        XCTAssertEqual(state.currentPage, .drives)
++        XCTAssertNil(state.alertMessage)
++    }
++
+     #if !WITH_QEMU_TCI
+     func testCurrentHardwareKeepsTheWindows10Choice() {
+         let state = VMWizardState()
+diff --git a/UTM.xcodeproj/xcshareddata/xcschemes/iOS.xcscheme b/UTM.xcodeproj/xcshareddata/xcschemes/iOS.xcscheme
+index be54403..7e9560e 100644
+--- a/UTM.xcodeproj/xcshareddata/xcschemes/iOS.xcscheme
++++ b/UTM.xcodeproj/xcshareddata/xcschemes/iOS.xcscheme
+@@ -59,7 +59,7 @@
+       ignoresPersistentStateOnLaunch = "NO"
+       debugDocumentVersioning = "YES"
+       debugServiceExtension = "internal"
+-      enableGPUValidationMode = "1"
++      enableGPUValidationMode = "0"
+       allowLocationSimulation = "YES">
+       <BuildableProductRunnable
+          runnableDebuggingMode = "0">

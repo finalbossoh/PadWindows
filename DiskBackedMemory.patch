@@ -1,0 +1,327 @@
+diff --git a/Configuration/UTMQemuConfiguration+Arguments.swift b/Configuration/UTMQemuConfiguration+Arguments.swift
+index eec2af0..28479a8 100644
+--- a/Configuration/UTMQemuConfiguration+Arguments.swift
++++ b/Configuration/UTMQemuConfiguration+Arguments.swift
+@@ -155,9 +155,56 @@ import Virtualization // for getting network interfaces
+         generatedArguments
+         userArguments
+     }
+-    
++
++    @QEMUArgumentBuilder func launchArguments(diskMemoryDirectory: URL?) -> [QEMUArgument] {
++        generatedArguments(diskMemoryDirectory: diskMemoryDirectory)
++        userArguments
++    }
++
++    /// Chooses the RAM backing just before start; it is never saved to the VM bundle.
++    func diskMemoryDirectoryForLaunch() throws -> URL? {
++        #if os(iOS)
++        guard system.usesDiskBackedMemoryWhenLow, supportsDiskBackedMemory else {
++            return nil
++        }
++        let mib = Int64(1024 * 1024)
++        let availableMemoryMib = UInt64(os_proc_available_memory()) / UInt64(mib)
++        #if WITH_QEMU_TCI
++        let usesSingleMapping = true
++        #else
++        let usesSingleMapping = UTMCapabilities.current.contains(.hasJitEntitlements)
++        #endif
++        guard system.isMemoryOverallocated(totalDeviceMemoryMib: availableMemoryMib, hasJitEntitlements: usesSingleMapping) else {
++            return nil
++        }
++
++        // Passing a directory makes QEMU open a private temporary file and unlink it immediately.
++        let directory = FileManager.default.temporaryDirectory
++        let (memoryBytes, overflow) = Int64(system.memorySize).multipliedReportingOverflow(by: mib)
++        let available = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
++        guard !overflow, let available, Int64(available) - 1024 * mib >= memoryBytes else {
++            throw UTMQemuVirtualMachineError.insufficientDiskSpaceForMemory
++        }
++        return directory
++        #else
++        return nil
++        #endif
++    }
++
++    var supportsDiskBackedMemory: Bool {
++        let machine = system.target.rawValue
++        return system.architecture == .aarch64 && (machine == "virt" || machine.hasPrefix("virt-"))
++            && !isHypervisorUsed && system.memorySize > 0
++            && !(qemu.machinePropertyOverride ?? "").contains("memory-backend=")
++            && !parsedUserArguments.contains(where: { ["-mem-path", "-m", "-machine", "-M"].contains($0) || $0.contains("memory-backend=") })
++    }
++
+     /// Only UTM generated arguments.
+-    @QEMUArgumentBuilder var generatedArguments: [QEMUArgument] {
++    var generatedArguments: [QEMUArgument] {
++        generatedArguments(diskMemoryDirectory: nil)
++    }
++
++    @QEMUArgumentBuilder private func generatedArguments(diskMemoryDirectory: URL?) -> [QEMUArgument] {
+         f("-L")
+         resourceURL
+         f()
+@@ -169,7 +216,7 @@ import Virtualization // for getting network interfaces
+         displayArguments
+         serialArguments
+         cpuArguments
+-        machineArguments
++        machineArguments(diskMemoryDirectory: diskMemoryDirectory)
+         architectureArguments
+         soundArguments
+         if isUsbUsed {
+@@ -633,10 +680,27 @@ import Virtualization // for getting network interfaces
+         system.hasSecureBootSupport && qemu.hasTPMDevice
+     }
+     
+-    @QEMUArgumentBuilder private var machineArguments: [QEMUArgument] {
++    @QEMUArgumentBuilder private func machineArguments(diskMemoryDirectory: URL?) -> [QEMUArgument] {
++        if let diskMemoryDirectory {
++            f("-object")
++            "memory-backend-file"
++            "id=mach-virt.ram"
++            "size=\(system.memorySize)M"
++            "mem-path="
++            diskMemoryDirectory
++            "share=on"
++            "prealloc=off"
++            "discard-data=on"
++            "dump=off"
++            f()
++        }
+         f("-machine")
+         system.target
+-        f(machineProperties)
++        machineProperties
++        if diskMemoryDirectory != nil {
++            "memory-backend=mach-virt.ram"
++        }
++        f()
+         if isHypervisorUsed {
+             f("-accel")
+             "hvf"
+diff --git a/Configuration/UTMQemuConfigurationSystem.swift b/Configuration/UTMQemuConfigurationSystem.swift
+index f4704af..010c852 100644
+--- a/Configuration/UTMQemuConfigurationSystem.swift
++++ b/Configuration/UTMQemuConfigurationSystem.swift
+@@ -44,6 +44,9 @@ struct UTMQemuConfigurationSystem: Codable {
+     
+     /// The JIT cache (code cache) in MiB.
+     var jitCacheSize: Int = 0
++
++    /// Allow a file-backed guest RAM mapping when an iPad is short on app memory.
++    var usesDiskBackedMemoryWhenLow = false
+     
+     enum CodingKeys: String, CodingKey {
+         case architecture = "Architecture"
+@@ -55,6 +58,7 @@ struct UTMQemuConfigurationSystem: Codable {
+         case isForceMulticore = "ForceMulticore"
+         case memorySize = "MemorySize"
+         case jitCacheSize = "JITCacheSize"
++        case usesDiskBackedMemoryWhenLow = "DiskBackedMemoryWhenLow"
+     }
+     
+     init() {
+@@ -76,6 +80,7 @@ struct UTMQemuConfigurationSystem: Codable {
+         isForceMulticore = try values.decode(Bool.self, forKey: .isForceMulticore)
+         memorySize = try values.decode(Int.self, forKey: .memorySize)
+         jitCacheSize = try values.decode(Int.self, forKey: .jitCacheSize)
++        usesDiskBackedMemoryWhenLow = try values.decodeIfPresent(Bool.self, forKey: .usesDiskBackedMemoryWhenLow) ?? false
+     }
+     
+     func encode(to encoder: Encoder) throws {
+@@ -89,6 +94,9 @@ struct UTMQemuConfigurationSystem: Codable {
+         try container.encode(isForceMulticore, forKey: .isForceMulticore)
+         try container.encode(memorySize, forKey: .memorySize)
+         try container.encode(jitCacheSize, forKey: .jitCacheSize)
++        if usesDiskBackedMemoryWhenLow {
++            try container.encode(true, forKey: .usesDiskBackedMemoryWhenLow)
++        }
+     }
+ }
+ 
+diff --git a/Platform/Shared/VMConfigSystemView.swift b/Platform/Shared/VMConfigSystemView.swift
+index 79a5878..12ed426 100644
+--- a/Platform/Shared/VMConfigSystemView.swift
++++ b/Platform/Shared/VMConfigSystemView.swift
+@@ -31,6 +31,13 @@ struct VMConfigSystemView: View {
+             Form {
+                 HardwareOptions(config: $config, architecture: $architecture, target: $target, warningMessage: $warningMessage)
+                 RAMSlider(systemMemory: $config.memorySize, onValidate: validateMemorySize)
++                #if os(iOS)
++                if config.architecture == .aarch64 && (config.target.rawValue == "virt" || config.target.rawValue.hasPrefix("virt-")) {
++                    DetailedSection("Disk-backed memory", description: "Use an app-private temporary file for guest RAM when the available app memory is low at startup.") {
++                        Toggle("Use storage when app memory is low", isOn: $config.usesDiskBackedMemoryWhenLow)
++                    }
++                }
++                #endif
+                 Section(header: Text("CPU")) {
+                     VMConfigConstantPicker(selection: $config.cpu, type: config.architecture.cpuType)
+                 }
+diff --git a/Platform/Shared/VMWizardHardwareView.swift b/Platform/Shared/VMWizardHardwareView.swift
+index 1edf780..1904689 100644
+--- a/Platform/Shared/VMWizardHardwareView.swift
++++ b/Platform/Shared/VMWizardHardwareView.swift
+@@ -108,8 +108,8 @@ struct VMWizardHardwareView: View {
+             }
+         } footer: {
+             if let budget = wizardState.windowsOnIPadMemoryBudgetMib,
+-               budget < UInt64(wizardState.windowsOnIPadMemoryEstimateMib) {
+-                Text("This process may not have enough memory to start Windows. iPadOS can close it if the limit is reached.")
++               Double(wizardState.windowsOnIPadMemoryEstimateMib) > Double(budget) * UTMQemuConfigurationSystem.memoryWarningThreshold {
++                Text("PadWindows will try disk-backed guest RAM if app memory is still low at startup.")
+             }
+         }
+     }
+diff --git a/Platform/Shared/VMWizardState.swift b/Platform/Shared/VMWizardState.swift
+index 25f6fec..4d10b2e 100644
+--- a/Platform/Shared/VMWizardState.swift
++++ b/Platform/Shared/VMWizardState.swift
+@@ -604,6 +604,7 @@ struct AlertMessage: Identifiable {
+         if isWindowsOnIPadPreset {
+             config.system.cpu = QEMUCPU_aarch64.max
+             config.system.jitCacheSize = windowsOnIPadCacheMib
++            config.system.usesDiskBackedMemoryWhenLow = true
+             config.qemu.hasHypervisor = false
+             config.input.usbBusSupport = .usb3_0
+         }
+diff --git a/Platform/iOS/PrivacyInfo.xcprivacy b/Platform/iOS/PrivacyInfo.xcprivacy
+index 5fb736d..fa8bb91 100644
+--- a/Platform/iOS/PrivacyInfo.xcprivacy
++++ b/Platform/iOS/PrivacyInfo.xcprivacy
+@@ -4,6 +4,14 @@
+ <dict>
+ 	<key>NSPrivacyAccessedAPITypes</key>
+ 	<array>
++		<dict>
++			<key>NSPrivacyAccessedAPIType</key>
++			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
++			<key>NSPrivacyAccessedAPITypeReasons</key>
++			<array>
++				<string>E174.1</string>
++			</array>
++		</dict>
+ 		<dict>
+ 			<key>NSPrivacyAccessedAPIType</key>
+ 			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+diff --git a/Services/UTMQemuVirtualMachine.swift b/Services/UTMQemuVirtualMachine.swift
+index ab50037..04c92b7 100644
+--- a/Services/UTMQemuVirtualMachine.swift
++++ b/Services/UTMQemuVirtualMachine.swift
+@@ -380,6 +380,14 @@ extension UTMQemuVirtualMachine {
+             #endif
+         }
+ 
++        let allArguments = try await MainActor.run {
++            let memoryDirectory = try config.diskMemoryDirectoryForLaunch()
++            if memoryDirectory != nil {
++                logger.debug("PadWindows: using disk-backed guest memory")
++            }
++            return config.launchArguments(diskMemoryDirectory: memoryDirectory)
++        }
++
+         // start TPM
+         if await config.qemu.hasTPMDevice {
+             let swtpm = UTMSWTPM()
+@@ -390,7 +398,6 @@ extension UTMQemuVirtualMachine {
+             self.swtpm = swtpm
+         }
+ 
+-        let allArguments = await config.allArguments
+         let arguments = allArguments.map({ $0.string })
+         let resources = allArguments.compactMap({ $0.fileUrls }).flatMap({ $0 })
+         let remoteBookmarks = await remoteBookmarks
+@@ -565,8 +572,12 @@ extension UTMQemuVirtualMachine {
+                 screenshotTimer = startScreenshotTimer()
+             }
+         } catch {
+-            // delete suspend state on error
+-            await registryEntry.setIsSuspended(false)
++            // A storage preflight failure leaves the saved state available for retry.
++            if case .insufficientDiskSpaceForMemory? = error as? UTMQemuVirtualMachineError {
++                logger.debug("PadWindows: retained suspended state after disk space check")
++            } else {
++                await registryEntry.setIsSuspended(false)
++            }
+             await qemuVM.kill()
+             // a start that fails before QEMU is running is not reported as a stop
+             removeRemoteSessionFiles()
+@@ -1172,6 +1183,7 @@ enum UTMQemuVirtualMachineError: Error {
+     case failedToAccessShortcut
+     case emulationNotSupported
+     case debuggerRequired
++    case insufficientDiskSpaceForMemory
+     case qemuError(String)
+     case accessDriveImageFailed
+     case accessShareFailed
+@@ -1192,6 +1204,8 @@ extension UTMQemuVirtualMachineError: LocalizedError {
+             return NSLocalizedString("This build of UTM does not support emulating the architecture of this VM.", comment: "UTMQemuVirtualMachine")
+         case .debuggerRequired:
+             return NSLocalizedString("Launch PadWindows from Xcode with Debug executable enabled to use JIT.", comment: "UTMQemuVirtualMachine")
++        case .insufficientDiskSpaceForMemory:
++            return NSLocalizedString("Disk-backed memory needs space for all guest RAM plus 1 GiB. Free storage or disable disk-backed memory in the VM's System settings.", comment: "UTMQemuVirtualMachine")
+         case .qemuError(let message):
+             return message
+         case .accessDriveImageFailed: return NSLocalizedString("Failed to access drive image path.", comment: "UTMQemuVirtualMachine")
+diff --git a/Tests/Shared/Configuration/QemuArgumentsTests.swift b/Tests/Shared/Configuration/QemuArgumentsTests.swift
+index f7e068a..c8d3a5a 100644
+--- a/Tests/Shared/Configuration/QemuArgumentsTests.swift
++++ b/Tests/Shared/Configuration/QemuArgumentsTests.swift
+@@ -75,6 +75,25 @@ import XCTest
+         QEMUArgumentList(config.allArguments)
+     }
+ 
++    func testDiskBackedGuestMemoryIsOnlyAddedToTheSelectedLaunch() {
++        let config = configuration(architecture: .aarch64, target: QEMUTarget_aarch64.virt)
++        config.qemu.hasHypervisor = false
++        config.system.memorySize = 4096
++        config.system.usesDiskBackedMemoryWhenLow = true
++        let directory = URL(fileURLWithPath: "/tmp/ram, backing", isDirectory: true)
++        XCTAssertTrue(config.supportsDiskBackedMemory)
++        XCTAssertFalse(config.allArguments.contains { $0.string.contains("memory-backend-file") })
++
++        let args = config.launchArguments(diskMemoryDirectory: directory)
++        let backend = args.first { $0.string.hasPrefix("memory-backend-file") }
++        XCTAssertEqual(backend?.string, "memory-backend-file,id=mach-virt.ram,size=4096M,mem-path=/tmp/ram,, backing,share=on,prealloc=off,discard-data=on,dump=off")
++        XCTAssertEqual(backend?.fileUrls, [directory])
++        XCTAssertTrue(args.contains { $0.string.contains("memory-backend=mach-virt.ram") })
++
++        config.qemu.machinePropertyOverride = "memory-backend=custom.ram"
++        XCTAssertFalse(config.supportsDiskBackedMemory)
++    }
++
+     // MARK: Drives
+ 
+     /// A CD drive with nothing inserted has no file, so `file.locking=off` must not
+diff --git a/Tests/Shared/Configuration/UTMQemuConfigurationSystemTests.swift b/Tests/Shared/Configuration/UTMQemuConfigurationSystemTests.swift
+index bdb3e06..38d414d 100644
+--- a/Tests/Shared/Configuration/UTMQemuConfigurationSystemTests.swift
++++ b/Tests/Shared/Configuration/UTMQemuConfigurationSystemTests.swift
+@@ -98,4 +98,15 @@ final class UTMQemuConfigurationSystemTests: XCTestCase {
+         system.clampCpuCount()
+         XCTAssertEqual(system.cpuCount, 4)
+     }
++
++    func testDiskBackedMemorySettingRoundTripsAndLegacyConfigurationDefaultsOff() throws {
++        var config = system(memory: 4096)
++        let encoder = PropertyListEncoder()
++        let decoder = PropertyListDecoder()
++        let legacy = try encoder.encode(config)
++        XCTAssertFalse(try decoder.decode(UTMQemuConfigurationSystem.self, from: legacy).usesDiskBackedMemoryWhenLow)
++        config.usesDiskBackedMemoryWhenLow = true
++        let stored = try encoder.encode(config)
++        XCTAssertTrue(try decoder.decode(UTMQemuConfigurationSystem.self, from: stored).usesDiskBackedMemoryWhenLow)
++    }
+ }
+diff --git a/Tests/Shared/Wizard/VMWizardStateTests.swift b/Tests/Shared/Wizard/VMWizardStateTests.swift
+index cd1903d..f7c7258 100644
+--- a/Tests/Shared/Wizard/VMWizardStateTests.swift
++++ b/Tests/Shared/Wizard/VMWizardStateTests.swift
+@@ -340,6 +340,7 @@ import XCTest
+         XCTAssertEqual(config.system.jitCacheSize, 128)
+         #endif
+         XCTAssertFalse(config.qemu.hasHypervisor)
++        XCTAssertTrue(config.system.usesDiskBackedMemoryWhenLow)
+         XCTAssertFalse(config.qemu.hasDebugLog)
+         XCTAssertTrue(config.qemu.hasTPMDevice)
+         XCTAssertTrue(config.qemu.hasUefiBoot)
